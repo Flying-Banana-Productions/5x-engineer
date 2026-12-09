@@ -65,6 +65,8 @@ Then produce your structured result:
 
     5x protocol emit author --complete --commit <hash>
 
+`<hash>` must be the commit `5x commit` just created in the run's worktree. The CLI refuses a commit that does not descend from this phase's admitted work. If you also committed in another worktree or branch, do not pass that SHA as `--commit`; cite it with `--notes` instead.
+
 Or if you need human help:
 
     5x protocol emit author --needs-human --reason "..."

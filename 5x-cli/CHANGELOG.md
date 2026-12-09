@@ -75,6 +75,23 @@ the OpenCode harness to OpenCode 2.x.
   warns with `opencode-missing` or `opencode-outdated` (with the matching
   `opencode upgrade --major` / `opencode upgrade` hint). It is detect-only.
 
+### Fixes
+
+- **Off-branch author commits are refused at record time** — on a bound
+  implementation run, recording an `author:*` result in a numeric phase now
+  replays that phase's admission walk with the new `commit` before appending.
+  A commit that does not descend from the phase's admitted work (for example
+  one made in another worktree or branch), or that the run's worktree cannot
+  resolve, fails with `IMPLEMENTATION_COMMIT_NOT_ADMISSIBLE` and is not
+  written. Before, it was accepted, and every later review render for the
+  phase failed with `CODE_DIFF_NOT_ANCESTOR`, even for unrelated commits. If
+  the phase history is already broken, recording fails with
+  `IMPLEMENTATION_ADMISSION_HISTORY_INVALID` and names the offending step;
+  `CODE_DIFF_NOT_ANCESTOR` from review rendering now names it too. This
+  applies in every governance mode. Record the run-branch commit as `commit`
+  and cite other SHAs in `notes`. The implementation author prompts now state
+  this rule.
+
 ### Upgrade notes
 
 - Upgrade OpenCode to 2.x with `opencode upgrade --major`. The 2.x installer

@@ -3668,22 +3668,34 @@ export async function resolveLegacyPreAuthorBase(input: {
 	return { status: "ok", baseCommit };
 }
 
+/** An admitted commit and the step that admitted it, for diagnostics. */
+interface AdmittedCommit {
+	commit: string;
+	step: string;
+}
+
+function admittedStepLabel(step: StepRecordPayload): string {
+	return `${step.step_name} (phase ${step.phase ?? "-"}, iteration ${step.iteration})`;
+}
+
 async function admittedCommits(input: {
 	steps: readonly StepRecordPayload[];
 	phase: string;
 	git: CodeDiffGit;
 }): Promise<
-	| { status: "ok"; commits: string[] }
+	| { status: "ok"; commits: AdmittedCommit[] }
 	| { status: "error"; code: string; message: string }
 > {
 	const refs = input.steps
 		.filter((step) => samePhase(step.phase, input.phase))
-		.map(admittedCommitRef)
-		.filter((commit): commit is string => Boolean(commit));
+		.flatMap((step) => {
+			const ref = admittedCommitRef(step);
+			return ref ? [{ ref, step: admittedStepLabel(step) }] : [];
+		});
 	try {
-		const commits: string[] = [];
-		for (const ref of refs) {
-			commits.push(await resolveCodeCommit(input.git, ref));
+		const commits: AdmittedCommit[] = [];
+		for (const { ref, step } of refs) {
+			commits.push({ commit: await resolveCodeCommit(input.git, ref), step });
 		}
 		return { status: "ok", commits };
 	} catch (error) {
@@ -3697,22 +3709,28 @@ async function admittedCommits(input: {
  */
 async function advanceReviewedCommit(input: {
 	git: CodeDiffGit;
-	commits: readonly string[];
+	commits: readonly AdmittedCommit[];
 	start: string;
 	excludedPaths: readonly string[];
 }): Promise<
 	| { status: "ok"; reviewedCommit: string }
-	| { status: "error"; code: string; message: string }
+	| {
+			status: "error";
+			code: string;
+			message: string;
+			offendingStep?: string;
+	  }
 > {
 	let reviewed = input.start;
 	try {
-		for (const commit of input.commits) {
+		for (const { commit, step } of input.commits) {
 			if (commit === reviewed) continue;
 			if (!(await isCodeAncestor(input.git, reviewed, commit))) {
 				return {
 					status: "error",
 					code: "CODE_DIFF_NOT_ANCESTOR",
-					message: `Recorded commit ${commit} is not a descendant of review base ${reviewed}.`,
+					message: `Recorded commit ${commit} from step ${step} is not a descendant of review base ${reviewed}.`,
+					offendingStep: step,
 				};
 			}
 			const paths = await changedCodePaths(
@@ -3727,6 +3745,186 @@ async function advanceReviewedCommit(input: {
 	} catch (error) {
 		return gitFailure(error);
 	}
+}
+
+/**
+ * Base and reviewed end for a phase from its pre-author capture (or legacy
+ * earliest git:commit parent) and every admitted commit, in journal order.
+ * Shared by review-context preparation and pre-append admission checks.
+ */
+async function resolveAdmittedReviewRange(input: {
+	recordStore: RecordStore;
+	executionRunId: string;
+	steps: readonly StepRecordPayload[];
+	phase: string;
+	git: CodeDiffGit;
+	excludedPaths: readonly string[];
+	/** Legacy base check target when the phase has no admitted commit. */
+	fallbackEnd: string;
+}): Promise<
+	| { status: "ok"; initialBase: string; reviewedCommit: string }
+	| {
+			status: "error";
+			code: string;
+			message: string;
+			offendingStep?: string;
+	  }
+> {
+	const { steps, phase, git } = input;
+	const admission = readPhaseAuthorAdmission(
+		input.recordStore,
+		input.executionRunId,
+		phase,
+	);
+	if (admission.status === "error") return admission;
+	const admitted = await admittedCommits({ steps, phase, git });
+	if (admitted.status === "error") return admitted;
+	let initialBase: string;
+	if (admission.status === "found") {
+		initialBase = admission.admission.preAuthorCommit;
+	} else if (
+		!steps.some(
+			(step) =>
+				step.step_name === "git:commit" &&
+				samePhase(step.phase, phase) &&
+				Boolean(step.head_commit),
+		)
+	) {
+		return {
+			status: "error",
+			code: "CODE_DIFF_MISSING_BASE",
+			message:
+				"No pre-author HEAD was captured, and this phase has no git:commit to recover one from. Current HEAD was not stamped as a pre-author base.",
+		};
+	} else {
+		const legacy = await resolveLegacyPreAuthorBase({
+			steps,
+			phase,
+			git,
+			reviewedCommit: admitted.commits.at(-1)?.commit ?? input.fallbackEnd,
+		});
+		if (legacy.status === "error") return legacy;
+		initialBase = legacy.baseCommit;
+	}
+	const advanced = await advanceReviewedCommit({
+		git,
+		commits: admitted.commits,
+		start: initialBase,
+		excludedPaths: input.excludedPaths,
+	});
+	if (advanced.status === "error") return advanced;
+	return {
+		status: "ok",
+		initialBase,
+		reviewedCommit: advanced.reviewedCommit,
+	};
+}
+
+const OFF_BRANCH_ADMISSION_HINT =
+	"Record a commit on the run's branch as `commit` (for example a receipt commit) and cite off-branch or other-worktree SHAs in `notes`. An admitted implementation commit must descend from the phase's review chain.";
+
+/**
+ * Pre-append check for an implementation author result. Replays the phase's
+ * admission walk with the candidate commit appended, so a commit that would
+ * make every later review render fail with CODE_DIFF_NOT_ANCESTOR is
+ * rejected before it enters the journal. Non-ancestry failures that review
+ * preparation reports on its own (dirty tree, missing legacy base, git
+ * errors in existing history) are left to that path.
+ */
+export async function checkImplementationAdmissionCandidate(input: {
+	recordStore: RecordStore;
+	executionRunId: string;
+	phase: string;
+	stepName: string;
+	iteration?: number;
+	commit: string;
+	git: CodeDiffGit;
+	excludedPaths: readonly string[];
+}): Promise<
+	| { status: "ok" }
+	| { status: "skipped"; reason: string }
+	| { status: "error"; code: string; message: string }
+> {
+	const phase = numericPhaseId(input.phase);
+	if (!phase) {
+		return { status: "skipped", reason: "not a numeric implementation phase" };
+	}
+	let commit: string;
+	try {
+		commit = await resolveCodeCommit(input.git, input.commit);
+	} catch (error) {
+		return {
+			status: "error",
+			code: "IMPLEMENTATION_COMMIT_NOT_ADMISSIBLE",
+			message: `Author result commit ${input.commit} is not a commit in the run's worktree (${gitFailure(error).message}). ${OFF_BRANCH_ADMISSION_HINT}`,
+		};
+	}
+	const candidate: StepRecordPayload = {
+		step_name: input.stepName,
+		phase,
+		iteration: input.iteration ?? -1,
+		result_json: { commit },
+		head_commit: null,
+		patch_id: null,
+		diff_summary: null,
+		duration_ms: null,
+		tokens_in: null,
+		tokens_out: null,
+		cost_usd: null,
+		model: null,
+	};
+	const candidateStep = admittedStepLabel(candidate);
+	const steps = [
+		...listRunSteps(input.recordStore, input.executionRunId),
+		candidate,
+	];
+	let result = await resolveAdmittedReviewRange({
+		recordStore: input.recordStore,
+		executionRunId: input.executionRunId,
+		steps,
+		phase,
+		git: input.git,
+		excludedPaths: input.excludedPaths,
+		fallbackEnd: commit,
+	});
+	if (result.status === "error" && result.code === "CODE_DIFF_MISSING_BASE") {
+		// No base to anchor on: still require admitted commits to form a chain.
+		const admitted = await admittedCommits({ steps, phase, git: input.git });
+		const first = admitted.status === "ok" ? admitted.commits[0] : undefined;
+		if (admitted.status === "error" || !first) {
+			return { status: "skipped", reason: result.message };
+		}
+		const chained = await advanceReviewedCommit({
+			git: input.git,
+			commits: admitted.commits,
+			start: first.commit,
+			excludedPaths: input.excludedPaths,
+		});
+		result =
+			chained.status === "ok"
+				? {
+						status: "ok",
+						initialBase: first.commit,
+						reviewedCommit: chained.reviewedCommit,
+					}
+				: chained;
+	}
+	if (result.status === "ok") return { status: "ok" };
+	if (result.code !== "CODE_DIFF_NOT_ANCESTOR") {
+		return { status: "skipped", reason: result.message };
+	}
+	if (result.offendingStep && result.offendingStep !== candidateStep) {
+		return {
+			status: "error",
+			code: "IMPLEMENTATION_ADMISSION_HISTORY_INVALID",
+			message: `Phase ${phase} admission history is already invalid: ${result.message} Recording another admission cannot repair it. Correct that record before admitting new work.`,
+		};
+	}
+	return {
+		status: "error",
+		code: "IMPLEMENTATION_COMMIT_NOT_ADMISSIBLE",
+		message: `Author result commit ${commit} cannot be admitted to phase ${phase}: ${result.message} ${OFF_BRANCH_ADMISSION_HINT}`,
+	};
 }
 
 function contextGit(input: {
@@ -3781,50 +3979,19 @@ export async function prepareImplementationReviewContext(input: {
 	} catch (error) {
 		return gitFailure(error);
 	}
-	const steps = listRunSteps(input.recordStore, input.executionRunId);
-	const admission = readPhaseAuthorAdmission(
-		input.recordStore,
-		input.executionRunId,
+	const range = await resolveAdmittedReviewRange({
+		recordStore: input.recordStore,
+		executionRunId: input.executionRunId,
+		steps: listRunSteps(input.recordStore, input.executionRunId),
 		phase,
-	);
-	if (admission.status === "error") return admission;
-	const admitted = await admittedCommits({ steps, phase, git });
-	if (admitted.status === "error") return admitted;
-	let initialBase: string;
-	if (admission.status === "found") {
-		initialBase = admission.admission.preAuthorCommit;
-	} else if (
-		!steps.some(
-			(step) =>
-				step.step_name === "git:commit" &&
-				samePhase(step.phase, phase) &&
-				Boolean(step.head_commit),
-		)
-	) {
-		return {
-			status: "error",
-			code: "CODE_DIFF_MISSING_BASE",
-			message:
-				"No pre-author HEAD was captured, and this phase has no git:commit to recover one from. Current HEAD was not stamped as a pre-author base.",
-		};
-	} else {
-		const legacy = await resolveLegacyPreAuthorBase({
-			steps,
-			phase,
-			git,
-			reviewedCommit: admitted.commits.at(-1) ?? head,
-		});
-		if (legacy.status === "error") return legacy;
-		initialBase = legacy.baseCommit;
-	}
-	const advanced = await advanceReviewedCommit({
 		git,
-		commits: admitted.commits,
-		start: initialBase,
 		excludedPaths,
+		fallbackEnd: head,
 	});
-	if (advanced.status === "error") return advanced;
-	const reviewedCommit = advanced.reviewedCommit;
+	if (range.status === "error") {
+		return { status: "error", code: range.code, message: range.message };
+	}
+	const { initialBase, reviewedCommit } = range;
 	try {
 		if (!(await isCodeAncestor(git, reviewedCommit, head))) {
 			return {
