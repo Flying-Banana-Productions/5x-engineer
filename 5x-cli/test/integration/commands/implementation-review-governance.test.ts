@@ -155,7 +155,12 @@ async function reopenRun(dir: string, runId: string): Promise<void> {
 	}
 }
 
-async function recordAuthor(dir: string, runId: string, iteration = "1") {
+async function recordAuthor(
+	dir: string,
+	runId: string,
+	iteration = "1",
+	commit = git(dir, "rev-parse", "HEAD"),
+) {
 	return cli(
 		dir,
 		[
@@ -173,7 +178,7 @@ async function recordAuthor(dir: string, runId: string, iteration = "1") {
 			iteration,
 			"--no-phase-checklist-validate",
 		],
-		{ result: "complete", commit: "abc123def" },
+		{ result: "complete", commit },
 	);
 }
 
@@ -203,6 +208,73 @@ function bindingPayload(
 }
 
 describe("implementation execution binding", () => {
+	test(
+		"refuses an author result whose commit forks off the phase's review chain",
+		async () => {
+			const { dir, planPath } = await initRepo();
+			try {
+				const sourceId = await startRun(dir, planPath);
+				await approvePlan(dir, sourceId);
+				await completeRun(dir, sourceId);
+				const executionId = await startRun(dir, planPath);
+				const bound = await recordAuthor(dir, executionId);
+				if (bound.exitCode !== 0) {
+					throw new Error(`${bound.stdout}\n${bound.stderr}`);
+				}
+				const forkPoint = git(dir, "rev-parse", "HEAD");
+				mkdirSync(join(dir, "src"), { recursive: true });
+				writeFileSync(join(dir, "src", "work.ts"), "export const a = 1;\n");
+				git(dir, "add", "src/work.ts");
+				git(dir, "commit", "-m", "on-branch work");
+				const onBranch = await recordAuthor(dir, executionId, "2");
+				if (onBranch.exitCode !== 0) {
+					throw new Error(`${onBranch.stdout}\n${onBranch.stderr}`);
+				}
+
+				// A commit made elsewhere: same objects, parent is the fork point,
+				// so it does not descend from the admitted on-branch work.
+				const side = git(
+					dir,
+					"commit-tree",
+					git(dir, "rev-parse", "HEAD^{tree}"),
+					"-p",
+					forkPoint,
+					"-m",
+					"source worktree fix",
+				);
+				const refused = await recordAuthor(dir, executionId, "3", side);
+				expect(refused.exitCode).not.toBe(0);
+				expect(`${refused.stdout}\n${refused.stderr}`).toContain(
+					"IMPLEMENTATION_COMMIT_NOT_ADMISSIBLE",
+				);
+				const steps = readFileSync(
+					join(
+						dir,
+						"docs",
+						"development",
+						"runs",
+						"governance",
+						executionId,
+						"steps.jsonl",
+					),
+					"utf8",
+				);
+				expect(steps).not.toContain(side);
+
+				writeFileSync(join(dir, "src", "work.ts"), "export const a = 2;\n");
+				git(dir, "add", "src/work.ts");
+				git(dir, "commit", "-m", "more on-branch work");
+				const resumed = await recordAuthor(dir, executionId, "3");
+				if (resumed.exitCode !== 0) {
+					throw new Error(`${resumed.stdout}\n${resumed.stderr}`);
+				}
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		{ timeout: 30000 },
+	);
+
 	test(
 		"auto-binds a separate execution run and keeps the copied ledger after source removal",
 		async () => {

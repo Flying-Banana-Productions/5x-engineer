@@ -225,7 +225,7 @@ async function recordAuthor(dir: string, runId: string, iteration: string) {
 			iteration,
 			"--no-phase-checklist-validate",
 		],
-		{ result: "complete", commit: "abc123def" },
+		{ result: "complete", commit: git(dir, "rev-parse", "HEAD") },
 	);
 }
 

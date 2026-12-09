@@ -182,6 +182,7 @@ import {
 	type ImplementationGovernanceReadiness,
 } from "../review-governance/implementation-boundary.js";
 import {
+	checkImplementationAdmissionCandidate,
 	describeBindingReadError,
 	ensureImplementationAdmission,
 	expectedSchemaForStore,
@@ -234,6 +235,7 @@ import {
 	currentRunPath,
 	writePointer,
 } from "./run-pointer.js";
+import { implementationExcludedPaths } from "./template-vars.js";
 
 export type { PreparedRecordStep, PrepareRecordStepOutcome };
 
@@ -3808,6 +3810,63 @@ function hasImplementationBinding(
 }
 
 /**
+ * Reject an implementation author result whose `commit` would break the
+ * phase's admission walk (for example a commit made in another worktree or
+ * branch). Runs before append so the journal never admits it. Applies in
+ * every governance mode: a broken walk blocks review rendering regardless.
+ */
+async function enforceAdmissibleAuthorCommit(input: {
+	params: RunRecordParams & { run: string; stepName: string; result: string };
+	db: Database;
+	config: FiveXConfig;
+	controlPlane?: ControlPlaneResult;
+	recordStore: RecordStore;
+}): Promise<void> {
+	const { params } = input;
+	if (!params.phase || !input.controlPlane) return;
+	if (!hasImplementationBinding(input.recordStore, params.run)) return;
+	let commit: unknown;
+	try {
+		const parsed = JSON.parse(params.result) as unknown;
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+		commit = (parsed as { commit?: unknown }).commit;
+	} catch {
+		return; // prepareRecordStepAppend reports invalid JSON.
+	}
+	if (typeof commit !== "string" || commit.length === 0) return;
+	const ctxResult = resolveRunExecutionContext(input.db, params.run, {
+		controlPlaneRoot: input.controlPlane.controlPlaneRoot,
+	});
+	if (!ctxResult.ok) return;
+	const ctx = ctxResult.context;
+	const git = workdirCodeDiffGit(ctx.effectiveWorkingDirectory);
+	const root = await git.exec(["rev-parse", "--show-toplevel"]);
+	if (root.exitCode !== 0) return;
+	const checked = await checkImplementationAdmissionCandidate({
+		recordStore: input.recordStore,
+		executionRunId: params.run,
+		phase: params.phase,
+		stepName: params.stepName,
+		...(params.iteration !== undefined ? { iteration: params.iteration } : {}),
+		commit,
+		git,
+		excludedPaths: implementationExcludedPaths({
+			repoRoot: root.stdout.trim(),
+			controlPlaneRoot: ctx.controlPlaneRoot,
+			planPath: ctx.effectivePlanPath,
+			paths: input.config.paths,
+		}),
+	});
+	if (checked.status === "error") {
+		throw new RecordError(checked.code, checked.message, {
+			step: params.stepName,
+			phase: params.phase,
+			commit,
+		});
+	}
+}
+
+/**
  * Reviewed commits that differ from HEAD only by excluded workflow paths.
  * A git failure leaves the commit unmatched so enforced freshness still denies.
  */
@@ -4139,6 +4198,13 @@ export async function recordStepInternal(
 			intent: "advance",
 			...(params.phase ? { phase: params.phase } : {}),
 			runId: params.run,
+			db,
+			config,
+			controlPlane,
+			recordStore,
+		});
+		await enforceAdmissibleAuthorCommit({
+			params,
 			db,
 			config,
 			controlPlane,

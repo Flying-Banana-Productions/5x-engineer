@@ -17,6 +17,7 @@ import {
 } from "../../../src/review-governance/implementation.js";
 import {
 	capturePhaseAuthorAdmission,
+	checkImplementationAdmissionCandidate,
 	PRE_AUTHOR_STEP_NAME,
 	prepareImplementationReviewContext,
 	readPhaseAuthorAdmission,
@@ -970,5 +971,183 @@ describe("pre-author capture and prepared context", () => {
 			status: "error",
 			code: "CODE_DIFF_INTERVENING",
 		});
+	});
+});
+
+describe("implementation admission candidate", () => {
+	// OTHER forks from BASE: it is not a descendant of MID, END, or REVIEW.
+	const forked = (maybe: string, commit: string) => {
+		if (commit === OTHER) return maybe === BASE || maybe === OTHER;
+		if (maybe === OTHER) return false;
+		const order = [BASE, MID, END, REVIEW];
+		return (
+			order.indexOf(maybe) !== -1 &&
+			order.indexOf(maybe) <= order.indexOf(commit)
+		);
+	};
+
+	function capturedRun() {
+		const run = setup();
+		capturePhaseAuthorAdmission({
+			recordStore: run.recordStore,
+			origin: ORIGIN,
+			executionRunId: "run1",
+			bindingId: "bind-1",
+			phase: "1",
+			preAuthorCommit: BASE,
+		});
+		step(run.recordStore, "git:commit", 1, MID);
+		step(run.recordStore, "author:implement", 1, MID, {
+			result: "complete",
+			commit: MID,
+		});
+		return run;
+	}
+
+	function check(
+		recordStore: ReturnType<typeof createMemoryRecordStore>,
+		commit: string,
+		git = fakeGit({ ancestor: forked }),
+	) {
+		return checkImplementationAdmissionCandidate({
+			recordStore,
+			executionRunId: "run1",
+			phase: "1",
+			stepName: "author:fix-quality",
+			iteration: 2,
+			commit,
+			git,
+			excludedPaths: [],
+		});
+	}
+
+	test("rejects an off-branch commit between on-branch admissions", async () => {
+		const { recordStore } = capturedRun();
+		expect(await check(recordStore, END)).toEqual({ status: "ok" });
+		const off = await check(recordStore, OTHER);
+		expect(off).toMatchObject({
+			status: "error",
+			code: "IMPLEMENTATION_COMMIT_NOT_ADMISSIBLE",
+		});
+		if (off.status !== "error") return;
+		expect(off.message).toContain(OTHER);
+		expect(off.message).toContain("author:fix-quality");
+		expect(off.message).toContain("`notes`");
+		// The rejected candidate was never appended; the chain still advances.
+		step(recordStore, "author:implement", 2, END, {
+			result: "complete",
+			commit: END,
+		});
+		expect(await check(recordStore, REVIEW)).toEqual({ status: "ok" });
+	});
+
+	test("rejects a commit the run's worktree cannot resolve", async () => {
+		const { recordStore } = capturedRun();
+		expect(
+			await check(recordStore, END, fakeGit({ missing: [END] })),
+		).toMatchObject({
+			status: "error",
+			code: "IMPLEMENTATION_COMMIT_NOT_ADMISSIBLE",
+		});
+	});
+
+	test("names the offending step when history is already invalid and recovers once it is unadmitted", async () => {
+		const { recordStore, store } = capturedRun();
+		const git = () =>
+			fakeGit({
+				ancestor: forked,
+				parents: { [MID]: [BASE], [END]: [MID], [OTHER]: [BASE] },
+			});
+		step(recordStore, "author:local-fixes", 3, MID, {
+			result: "complete",
+			commit: OTHER,
+		});
+		const rendered = await prepareImplementationReviewContext({
+			store,
+			recordStore,
+			origin: ORIGIN,
+			executionRunId: "run1",
+			bindingId: "bind-1",
+			phase: "1",
+			excludedPaths: [],
+			git: git(),
+		});
+		expect(rendered).toMatchObject({
+			status: "error",
+			code: "CODE_DIFF_NOT_ANCESTOR",
+		});
+		if (rendered.status !== "error") return;
+		expect(rendered.message).toContain(
+			"author:local-fixes (phase 1, iteration 3)",
+		);
+		const blocked = await check(recordStore, END, git());
+		expect(blocked).toMatchObject({
+			status: "error",
+			code: "IMPLEMENTATION_ADMISSION_HISTORY_INVALID",
+		});
+		if (blocked.status !== "error") return;
+		expect(blocked.message).toContain("author:local-fixes");
+
+		// The same history with the source SHA carried as sourceCommit is
+		// evidence, not an admission: the original base and range return.
+		const recovered = setup();
+		capturePhaseAuthorAdmission({
+			recordStore: recovered.recordStore,
+			origin: ORIGIN,
+			executionRunId: "run1",
+			bindingId: "bind-1",
+			phase: "1",
+			preAuthorCommit: BASE,
+		});
+		step(recovered.recordStore, "git:commit", 1, MID);
+		step(recovered.recordStore, "author:implement", 1, MID, {
+			result: "complete",
+			commit: MID,
+		});
+		step(recovered.recordStore, "author:local-fixes", 3, MID, {
+			result: "complete",
+			sourceCommit: OTHER,
+		});
+		const ready = await prepareImplementationReviewContext({
+			store: recovered.store,
+			recordStore: recovered.recordStore,
+			origin: ORIGIN,
+			executionRunId: "run1",
+			bindingId: "bind-1",
+			phase: "1",
+			excludedPaths: [],
+			git: fakeGit({ ancestor: forked, head: MID }),
+		});
+		expect(ready).toMatchObject({
+			status: "ready",
+			diff: { baseCommit: BASE, reviewedCommit: MID },
+		});
+		expect(await check(recovered.recordStore, END, git())).toEqual({
+			status: "ok",
+		});
+	});
+
+	test("still requires a chain when the phase has no base to anchor on", async () => {
+		const { recordStore } = setup();
+		step(recordStore, "author:implement", 1, END, {
+			result: "complete",
+			commit: END,
+		});
+		expect(await check(recordStore, OTHER)).toMatchObject({
+			status: "error",
+			code: "IMPLEMENTATION_COMMIT_NOT_ADMISSIBLE",
+		});
+		expect(await check(recordStore, REVIEW)).toEqual({ status: "ok" });
+		expect(
+			await checkImplementationAdmissionCandidate({
+				recordStore,
+				executionRunId: "run1",
+				phase: "plan",
+				stepName: "author:plan",
+				commit: OTHER,
+				git: fakeGit({ ancestor: forked }),
+				excludedPaths: [],
+			}),
+		).toMatchObject({ status: "skipped" });
 	});
 });
