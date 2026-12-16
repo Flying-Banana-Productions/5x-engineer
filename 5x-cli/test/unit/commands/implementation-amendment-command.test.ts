@@ -545,8 +545,7 @@ describe("review implementation amend", () => {
 					hypotheticalCauses: [],
 				});
 
-				const rationale =
-					"Operator moved the provider check to a later phase";
+				const rationale = "Operator moved the provider check to a later phase";
 				const requested = await requestImplementationAmendment(
 					{ runId: RUN, phase: "2", findingId: "R1", rationale },
 					ctx,
