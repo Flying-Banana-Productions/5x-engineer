@@ -35,6 +35,7 @@ import {
 	implementationReviewObservationKey,
 } from "../review-budget/record-lines.js";
 import type { ParsedDeliveryBudget } from "../review-budget/types.js";
+import { withEffectiveGateCauses } from "../review-governance/amendment-request.js";
 import { deriveInheritedBudgetGovernance } from "../review-governance/architecture-approval.js";
 import type { CodeDiffContext } from "../review-governance/code-diff.js";
 import {
@@ -732,7 +733,12 @@ export async function composeImplementationReviewerRecord(input: {
 		};
 	}
 	const planAmendments = planAmendmentCount({
-		observations: priorObservations,
+		// Operator amendment requests count as plan amendments in telemetry.
+		observations: withEffectiveGateCauses(
+			input.ctx.recordStore,
+			input.runId,
+			priorObservations,
+		),
 		amendments: textAmendments.filter(
 			(entry): entry is ImplementationPlanAmendmentPayload =>
 				entry.kind !== "plan-schema-migration" &&

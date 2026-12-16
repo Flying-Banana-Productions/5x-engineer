@@ -210,6 +210,7 @@ alone do not fail the command; failure findings return nonzero.
 | No phases found | Check numeric `## Phase N: …` headings and Markdown checklists |
 
 For plan amendments, use the installed workflow's guidance and
-`review implementation amend`. For a plan whose completion gates lack checklist
+`review implementation amend`. When the operator, not the reviewer, decides a
+finding needs a plan change, start with `review implementation request-amendment`. For a plan whose completion gates lack checklist
 markers, preview `plan repair-checklists --dry-run`. See
 [automation](automation.md#review-governance).

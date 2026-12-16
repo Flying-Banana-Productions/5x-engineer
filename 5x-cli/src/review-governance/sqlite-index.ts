@@ -9,6 +9,10 @@ import {
 	type ImplementationObservationGateCause,
 } from "../review-budget/record-lines.js";
 import {
+	applyAmendmentRequests,
+	listAmendmentRequests,
+} from "./amendment-request.js";
+import {
 	applyDecisionCauseCoverage,
 	applyImplementationDecisionCauseCoverage,
 	classifyDecisionAcceptance,
@@ -250,6 +254,7 @@ export function reindexReviewGovernance(
 			decisionCount += 1;
 		}
 		const advisoryBindings = new Set<string>();
+		const amendmentRequests = listAmendmentRequests(recordStore, id);
 		for (const [seq, line] of budget.entries()) {
 			const raw = line.payload as { kind?: unknown; version?: unknown } | null;
 			if (!raw || typeof raw.kind !== "string") continue;
@@ -318,12 +323,16 @@ export function reindexReviewGovernance(
 					JSON.stringify(redactOrigin(line.origin, [])),
 					observation.createdAt,
 				);
+				const effectiveCauses = applyAmendmentRequests(
+					observation,
+					amendmentRequests,
+				);
 				if (
-					!observation.gateCauses.length ||
+					!effectiveCauses.length ||
 					advisoryBindings.has(observation.bindingId)
 				)
 					continue;
-				let causes = observation.gateCauses;
+				let causes = effectiveCauses;
 				let predecessorGateId: string | undefined;
 				let chainDepth = 0;
 				while (causes.length > 0) {
