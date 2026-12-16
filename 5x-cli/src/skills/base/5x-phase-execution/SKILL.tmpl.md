@@ -532,6 +532,23 @@ only `authorize_amendment`. Record it and follow the authorize → amend → ass
 → register → resume sequence in Step 5b. Use Step 5a to continue, override, or
 abort without amending.
 
+**Operator-requested amendment.** The reviewer may keep a finding as
+implementation or scope work while the operator decides the plan, not the
+code, should change (for example, an acceptance criterion moves to a later
+phase). Do not ask the author to satisfy the criterion and do not check its
+box. Record the operator's decision against that finding:
+
+    5x review implementation request-amendment --phase $PHASE --finding <id> \
+      --rationale '<the operator decision, in their words>'
+
+The finding becomes a `plan_amendment` cause on the current review, so
+`5x review gate show --phase $PHASE` offers `authorize_amendment` in either
+mode. Continue with the authorize → amend → assess → register → resume
+sequence in Step 5b and include the finding in `--resolution-ref`. Use this
+only on an explicit operator decision, never on your own judgment. A review
+that already has a recorded gate decision takes no new request; record a
+fresh review first.
+
 When `PINNED_MODE` is empty, use the legacy readiness route:
 
 **If `readiness: "ready"`:**
@@ -644,7 +661,7 @@ pauses for author amendment and plan re-review; it is not permission to
 implement new scope. Do not record a generic `human:gate` or approve-override
 for this gate. On restart, show the gate again and resume from its route.
 
-Semantic plan changes on this same active run follow authorize → amend → assess → register → resume. `5x review implementation bind` only attaches the initial
+Semantic plan changes on this same active run follow authorize → amend → assess → register → resume. The gate opens from a reviewer `plan_defect` or from an operator request (`5x review implementation request-amendment`, see Step 4). `5x review implementation bind` only attaches the initial
 approved source and cannot replace that binding or repair drift. Record
 `authorize_amendment` with structured `amendmentScope`: `--predecessor-revision`,
 `--earliest-affected-phase`, `--reopen-completed-phases true|false`, repeatable
@@ -680,6 +697,11 @@ For each `human_required` review item (and any ambiguous context in
 $REASON), draft a concrete recommendation for how the author should resolve
 it. Present these recommendations to the human along with the escalation
 reason — do not ask the human to write guidance from scratch.
+
+If the human's answer changes the plan rather than the code (an outcome,
+acceptance criterion, or boundary), it is not author guidance: follow
+**Operator-requested amendment** in Step 4 instead of continue-with-guidance
+or approve-override.
 
 Checkpoint the run records before waiting on the human (the review commit
 and verdict record left them dirty):

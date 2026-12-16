@@ -249,6 +249,15 @@ run exposes: `review gate show --phase <p>` offers only `authorize_amendment`,
 for the amendment sequence below. It never blocks phase completion; continue,
 override, and abort stay on the v1 human gate.
 
+When the reviewer keeps a finding as implementation or scope work but the
+operator decides the plan should change instead, record that decision with
+`review implementation request-amendment --phase <p> --finding <id> --rationale
+<text>`. The finding becomes a `plan_amendment` cause on the phase's governing
+review, so `review gate show --phase <p>` offers `authorize_amendment` in
+advisory and enforced runs. The request is not authorization: the amendment
+sequence below still applies in full. A review that already has a recorded gate
+decision does not accept a new request.
+
 `review implementation amend` registers a human-authorized, reviewer-approved
 semantic plan amendment on the existing execution run. It requires the coupled
 `authorize_amendment` human step, the plan reviewer's approval step in the same

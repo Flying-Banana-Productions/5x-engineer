@@ -19,6 +19,7 @@ import {
 	type ImplementationObservationGateCause,
 	type ImplementationReviewObservationPayload,
 } from "../review-budget/record-lines.js";
+import { effectiveObservationGateCauses } from "./amendment-request.js";
 import {
 	decodeImplementationDecisionPayload,
 	decodeReviewDecisionPayload,
@@ -552,7 +553,7 @@ function implementationObservations(
  * observations are skipped. A bound journal that cannot be folded has no
  * certifying observation; an unbound fixture keeps the pre-revision view.
  */
-function latestGoverningImplementationObservation(
+export function latestGoverningImplementationObservation(
 	recordStore: RecordStore,
 	runId: string,
 	phase: string,
@@ -588,7 +589,10 @@ export function deriveGatelessImplementationObservation(
 		runId,
 		phase,
 	);
-	if (latest?.route !== "human_gate" || latest.gateCauses.length > 0)
+	if (
+		latest?.route !== "human_gate" ||
+		effectiveObservationGateCauses(recordStore, runId, latest).length > 0
+	)
 		return null;
 	const mode = bindingFingerprint(recordStore, runId, latest.bindingId).mode;
 	return mode === "enforced" ? latest : null;
@@ -604,12 +608,18 @@ export function deriveOpenImplementationGate(
 		runId,
 		phase,
 	);
-	if (!latest || latest.gateCauses.length === 0) return null;
+	if (!latest) return null;
+	const effectiveCauses = effectiveObservationGateCauses(
+		recordStore,
+		runId,
+		latest,
+	);
+	if (effectiveCauses.length === 0) return null;
 	const fingerprint = bindingFingerprint(recordStore, runId, latest.bindingId);
 	// Advisory bindings keep v1 routing; their gate causes are informational.
 	if (fingerprint.mode === "advisory") return null;
 	const decisions = listImplementationDecisions(recordStore, runId).decisions;
-	let causes = latest.gateCauses;
+	let causes = effectiveCauses;
 	let predecessorGateId: string | undefined;
 	while (causes.length > 0) {
 		const gateId = implementationObservationGateId({
@@ -664,8 +674,9 @@ export function deriveOpenImplementationGate(
  * Advisory bindings derive no open gate, so their causes never block phase
  * completion. A `plan_amendment` cause is the one exception, and only for
  * `review gate show` and `review decide`: a scoped `authorize_amendment` is
- * the sole entry to `5x review implementation amend`. Boundary and run-state
- * checks keep using deriveOpenImplementationGate.
+ * the sole entry to `5x review implementation amend`. The cause comes from a
+ * reviewer `plan_defect` or from an operator amendment request. Boundary and
+ * run-state checks keep using deriveOpenImplementationGate.
  */
 export function deriveAdvisoryAmendmentGate(
 	recordStore: RecordStore,
@@ -680,9 +691,11 @@ export function deriveAdvisoryAmendmentGate(
 	if (!latest) return null;
 	const fingerprint = bindingFingerprint(recordStore, runId, latest.bindingId);
 	if (fingerprint.mode !== "advisory") return null;
-	const causes = latest.gateCauses.filter(
-		(cause) => cause.kind === "plan_amendment",
-	);
+	const causes = effectiveObservationGateCauses(
+		recordStore,
+		runId,
+		latest,
+	).filter((cause) => cause.kind === "plan_amendment");
 	if (causes.length === 0) return null;
 	const gateId = implementationObservationGateId({
 		runId,

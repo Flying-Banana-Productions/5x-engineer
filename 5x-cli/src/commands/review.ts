@@ -7,6 +7,7 @@ import {
 	amendImplementationPlanCommand,
 	bindApprovedImplementation,
 	finishImplementationCorrections,
+	requestImplementationAmendment,
 	type SubmitPlanReviewDecisionPayload,
 	showReviewGate,
 	submitReviewDecision,
@@ -353,6 +354,40 @@ export function registerReview(parent: Command) {
 				await bindApprovedImplementation(
 					{ executionRunId: runId, sourceRunId: opts.sourceRun },
 					{ context },
+				),
+			);
+		});
+
+	implementation
+		.command("request-amendment")
+		.description(
+			"Record an operator request that a reviewer finding be resolved by a plan amendment instead of a code change",
+		)
+		.option("--run <id>", "Execution run (defaults to the ambient run)")
+		.requiredOption("--phase <phase>", "Phase of the governing review")
+		.requiredOption(
+			"--finding <id>",
+			"Finding id on the phase's latest governing review",
+		)
+		.requiredOption(
+			"--rationale <text>",
+			"The operator's reason the plan, not the code, should change",
+		)
+		.addHelpText(
+			"after",
+			"\nUse this when the operator decides a finding the reviewer kept as an implementation or scope finding should be resolved by amending the plan. The finding becomes a plan_amendment cause on that review, so 5x review gate show --phase offers authorize_amendment. The request does not authorize or apply an amendment and does not complete the phase: continue with authorize_amendment, the amended plan commit, the plan re-review, and 5x review implementation amend. A review with a recorded gate decision cannot take a new request; record a fresh review first.\n",
+		)
+		.action(async (opts) => {
+			const { runId, context } = await contextFor(opts.run);
+			outputSuccess(
+				await requestImplementationAmendment(
+					{
+						runId,
+						phase: opts.phase,
+						findingId: opts.finding,
+						rationale: opts.rationale,
+					},
+					context,
 				),
 			);
 		});

@@ -27,6 +27,7 @@ import {
 	type ImplementationReviewContextPayload,
 	type ImplementationReviewObservationPayload,
 } from "../review-budget/record-lines.js";
+import { effectiveObservationGateCauses } from "./amendment-request.js";
 import {
 	assertCleanCodeWorktree,
 	type CodeDiffGit,
@@ -617,7 +618,8 @@ export async function finishImplementationCorrection(
 	}
 	const durableShortcut =
 		observation.route === "author_revision" &&
-		observation.gateCauses.length === 0 &&
+		effectiveObservationGateCauses(input.recordStore, input.runId, observation)
+			.length === 0 &&
 		!observation.diagnostics.some(
 			(diagnostic) => diagnostic.severity === "error",
 		) &&

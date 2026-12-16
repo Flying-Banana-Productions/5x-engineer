@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { resolveAmendmentReviewContext } from "../../../src/commands/amendment-review-context.js";
 import {
 	amendImplementationPlanCommand,
+	requestImplementationAmendment,
 	showReviewGate,
 	submitReviewDecision,
 } from "../../../src/commands/review-decision.handler.js";
@@ -509,6 +510,156 @@ describe("review implementation amend", () => {
 					ctx,
 				);
 				expect(preview.dryRun).toBe(true);
+				const recorded = await amendImplementationPlanCommand(input, ctx);
+				expect(recorded.created).toBe(true);
+				expect(recorded.completionAuthorized).toBe(false);
+			} finally {
+				repo.ctx.db.close();
+				rmSync(repo.dir, { recursive: true, force: true });
+			}
+		},
+		20000,
+	);
+
+	test.serial(
+		"an operator amendment request opens the advisory gate for a finding the reviewer kept as implementation work",
+		async () => {
+			const repo = repoFixture();
+			try {
+				const { ctx } = repo;
+				const { fingerprint, putStep } = seedImplementationAmendmentObservation(
+					ctx,
+					{
+						runId: RUN,
+						priorCommit: repo.prior,
+						authorCommit: repo.author,
+						planCause: false,
+					},
+				);
+				const promptStore = createMemoryPromptStore();
+				const deps = { context: ctx, promptStore };
+				// The reviewer opened no amendment path.
+				expect(await showReviewGate(RUN, deps, { phase: "2" })).toMatchObject({
+					open: false,
+					mode: "advisory",
+					hypotheticalCauses: [],
+				});
+
+				const rationale =
+					"Operator moved the provider check to a later phase";
+				const requested = await requestImplementationAmendment(
+					{ runId: RUN, phase: "2", findingId: "R1", rationale },
+					ctx,
+				);
+				expect(requested).toMatchObject({
+					created: true,
+					mode: "advisory",
+					request: {
+						observationId: "obs-2",
+						findingId: "R1",
+						fingerprint,
+						rationale,
+					},
+				});
+				expect(requested.gateId).not.toBeNull();
+				const requestStep = ctx.recordStore
+					.listLines(RUN, "steps")
+					.find(
+						(line) =>
+							(line.payload as { step_name?: string }).step_name ===
+							"human:amendment-request",
+					);
+				expect(requestStep?.origin?.performer).toMatchObject({
+					kind: "human",
+					role: "operator",
+				});
+
+				// A retry is idempotent; a different rationale is a conflict.
+				expect(
+					await requestImplementationAmendment(
+						{ runId: RUN, phase: "2", findingId: "R1", rationale },
+						ctx,
+					),
+				).toMatchObject({ created: false, gateId: requested.gateId });
+				await expect(
+					requestImplementationAmendment(
+						{
+							runId: RUN,
+							phase: "2",
+							findingId: "R1",
+							rationale: "something else",
+						},
+						ctx,
+					),
+				).rejects.toMatchObject({ code: "AMENDMENT_REQUEST_CONFLICT" });
+
+				const shown = await showReviewGate(RUN, deps, { phase: "2" });
+				if (!shown.open || !("gate" in shown))
+					throw new Error("expected an advisory amendment gate");
+				expect(shown.gate.gateId).toBe(requested.gateId as string);
+				expect(shown).toMatchObject({
+					mode: "advisory",
+					allowedChoices: ["authorize_amendment"],
+				});
+				expect(shown.gate.causes).toEqual([
+					{ kind: "plan_amendment", findingId: "R1", fingerprint },
+				]);
+				// The reviewer's observation is unchanged.
+				const observation = ctx.store
+					.listImplementationReviews(RUN)
+					.find((candidate) => candidate.id === "obs-2");
+				expect(observation?.gateCauses).toEqual([]);
+
+				const decided = await submitReviewDecision(
+					{
+						runId: RUN,
+						gateId: shown.gate.gateId,
+						phase: "2",
+						findingIds: ["R1"],
+						payload: {
+							choice: "authorize_amendment",
+							rationale,
+							evidence: [],
+							amendmentScope: {
+								predecessorRevisionId: "binding-1",
+								earliestAffectedPhase: "2",
+								reopenCompletedPhases: false,
+								claimEdits: [],
+								resolutionRefs: [
+									{
+										phase: "2",
+										observationId: "obs-2",
+										findingId: "R1",
+										fingerprint,
+									},
+								],
+							},
+						},
+					},
+					deps,
+				);
+				expect(decided).toMatchObject({ nextAction: "plan_amendment" });
+
+				// A decided review takes no further request.
+				await expect(
+					requestImplementationAmendment(
+						{ runId: RUN, phase: "2", findingId: "R2", rationale },
+						ctx,
+					),
+				).rejects.toMatchObject({
+					code: "AMENDMENT_REQUEST_REJECTED",
+					message: expect.stringContaining("recorded gate decision"),
+				});
+
+				const human = ctx.recordStore
+					.listLines(RUN, "steps")
+					.find(
+						(line) =>
+							(line.payload as { step_name?: string }).step_name ===
+							"human:review-governance",
+					);
+				if (!human) throw new Error("expected the coupled human step");
+				const input = recordPlanReview(repo, putStep, human.idempotencyKey);
 				const recorded = await amendImplementationPlanCommand(input, ctx);
 				expect(recorded.created).toBe(true);
 				expect(recorded.completionAuthorized).toBe(false);

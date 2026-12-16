@@ -21,6 +21,13 @@ import type { AmendmentScope, ReviewerVerdict } from "../protocol.js";
 import type { BindingApprovalFinalization } from "../review-budget/record-lines.js";
 import type { DerivedBudgetResult } from "../review-budget/types.js";
 import {
+	amendmentRequestKey,
+	decodeAmendmentRequestPayload,
+	effectiveObservationGateCauses,
+	prepareAmendmentRequest,
+	withEffectiveGateCauses,
+} from "../review-governance/amendment-request.js";
+import {
 	assertCleanCodeWorktree,
 	CodeDiffError,
 	changedCodePaths,
@@ -44,6 +51,7 @@ import {
 	governanceDecisionKey,
 	type ImplementationDecisionPayload,
 	implementationDecisionNextAction,
+	listImplementationDecisions,
 	type ReviewDecisionPayload,
 } from "../review-governance/decisions.js";
 import { fingerprintVerdictItem } from "../review-governance/fingerprint.js";
@@ -78,6 +86,7 @@ import {
 	ensureImplementationGatePrompt,
 	ensureReviewGatePrompt,
 	implementationGatePromptContext,
+	latestGoverningImplementationObservation,
 	repairReviewGatePrompts,
 	resolveGatePromptProjection,
 	reviewGatePromptContext,
@@ -1229,16 +1238,18 @@ async function showImplementationReviewGate(
 				}),
 				exampleCommand: `5x review decide --gate ${gate.gateId} --choice authorize_amendment --finding <id> --rationale '<text>' --predecessor-revision <revision> --earliest-affected-phase <phase> --reopen-completed-phases false`,
 			};
+		const latest = ctx.store
+			.listImplementationReviews(runId)
+			.filter((observation) => observation.phase === phase)
+			.at(-1);
 		return {
 			open: false as const,
 			domain: "implementation" as const,
 			phase,
 			mode: "advisory" as const,
-			hypotheticalCauses:
-				ctx.store
-					.listImplementationReviews(runId)
-					.filter((observation) => observation.phase === phase)
-					.at(-1)?.gateCauses ?? [],
+			hypotheticalCauses: latest
+				? effectiveObservationGateCauses(ctx.recordStore, runId, latest)
+				: [],
 		};
 	}
 	repairReviewGatePrompts(ctx.recordStore, promptStore, runId);
@@ -1305,7 +1316,10 @@ async function acceptStoredImplementationDecision(
 	const eligible = new Map<string, string>();
 	for (const ref of stored.findingRefs)
 		eligible.set(ref.findingId, ref.fingerprint);
-	for (const cause of observation?.gateCauses ?? []) {
+	const causes = observation
+		? effectiveObservationGateCauses(ctx.recordStore, input.runId, observation)
+		: [];
+	for (const cause of causes) {
 		if ("findingId" in cause) eligible.set(cause.findingId, cause.fingerprint);
 	}
 	const findingRefs = implementationFindingRefs({
@@ -1504,9 +1518,13 @@ function recordedAmendmentScope(
 		amendmentScope: input.amendmentScope,
 		findingRefs: input.findingRefs,
 		sourceObservationId: input.sourceObservationId,
-		observations: ctx.store
-			.listImplementationReviews(runId)
-			.filter((observation) => observation.bindingId === binding.id),
+		observations: withEffectiveGateCauses(
+			ctx.recordStore,
+			runId,
+			ctx.store
+				.listImplementationReviews(runId)
+				.filter((observation) => observation.bindingId === binding.id),
+		),
 		phaseIds: effectivePhaseIds(folded, current.approvedPlanBytes),
 		currentRevisionId: folded.currentRevisionId,
 		ledgerClaimIds,
@@ -1766,6 +1784,139 @@ async function appendAmendmentThroughAdmission(
 			...(budgetLine ? [{ created: true, line: budgetLine }] : []),
 		],
 	};
+}
+
+/**
+ * Record an operator request that a reviewer finding be resolved by a plan
+ * amendment instead of a code change. The request adds a `plan_amendment`
+ * cause to the phase's governing review, which opens the ordinary
+ * authorize → amend → assess → register sequence. It does not authorize the
+ * amendment, change the plan, or complete the phase.
+ */
+export async function requestImplementationAmendment(
+	input: {
+		runId: string;
+		phase: string;
+		findingId: string;
+		rationale: string;
+	},
+	ctx: ReviewBudgetCommandContext,
+	deps: { now?: () => string } = {},
+) {
+	const binding = ctx.store.getImplementationBinding(input.runId);
+	if (!binding)
+		fail("IMPLEMENTATION_BINDING_MISSING", "implementation binding is missing");
+	const observation = latestGoverningImplementationObservation(
+		ctx.recordStore,
+		input.runId,
+		input.phase,
+	);
+	const gateFor = (phase: string) =>
+		binding.mode === "advisory"
+			? deriveAdvisoryAmendmentGate(ctx.recordStore, input.runId, phase)
+			: deriveOpenImplementationGate(ctx.recordStore, input.runId, phase);
+	const result = (
+		request: ReturnType<typeof decodeAmendmentRequestPayload>,
+		created: boolean,
+	) => {
+		const gate = gateFor(request.phase);
+		return {
+			created,
+			mode: binding.mode,
+			request,
+			gateId: gate?.gateId ?? null,
+			nextCommand: `5x review gate show --run ${input.runId} --phase ${request.phase}`,
+		};
+	};
+	if (observation) {
+		const existing = ctx.recordStore.getLine(
+			input.runId,
+			"decisions",
+			amendmentRequestKey(observation.id, input.findingId),
+		);
+		if (existing) {
+			const stored = decodeAmendmentRequestPayload(existing.payload);
+			if (stored.rationale !== input.rationale.trim())
+				fail(
+					"AMENDMENT_REQUEST_CONFLICT",
+					`Finding ${input.findingId} on review ${observation.id} already has an amendment request with a different rationale.`,
+					{ request: stored },
+				);
+			return result(stored, false);
+		}
+	}
+	const decidedObservationIds = new Set(
+		listImplementationDecisions(ctx.recordStore, input.runId).decisions.map(
+			(decision) => decision.observationId,
+		),
+	);
+	const prepared = prepareAmendmentRequest({
+		observation,
+		phase: input.phase,
+		findingId: input.findingId,
+		rationale: input.rationale,
+		decidedObservationIds,
+		...(deps.now ? { now: deps.now } : {}),
+	});
+	if (!prepared.ok) fail(prepared.code, prepared.message);
+	const request = prepared.request;
+	const run = getRunV1(ctx.db, input.runId);
+	if (!run) fail("RUN_NOT_FOUND", `Run ${input.runId} not found`);
+	let admitted: Awaited<ReturnType<typeof prepareRecordStepAppend>>;
+	try {
+		admitted = await prepareRecordStepAppend(
+			{
+				run: input.runId,
+				stepName: "human:amendment-request",
+				phase: request.phase,
+				result: JSON.stringify({
+					requestId: request.requestId,
+					observationId: request.observationId,
+					findingId: request.findingId,
+				}),
+				performer: { kind: "human", role: "operator" },
+			},
+			ctx,
+		);
+	} catch (error) {
+		if (error instanceof RecordError)
+			throw new CliError(error.code, error.message, error.detail);
+		throw error;
+	}
+	if (admitted.outcome === "duplicate")
+		fail(
+			"AMENDMENT_REQUEST_STEP_CONFLICT",
+			"amendment request step identity already exists",
+		);
+	const written = await finalizeAndWritePreparedStep(
+		admitted.prepared,
+		{
+			db: ctx.db,
+			config: ctx.config,
+			recordStore: ctx.recordStore,
+			originFor: ctx.originFor,
+			run,
+		},
+		{
+			mode: "paired-all-new",
+			extraOps: (_finalized, envelope) => [
+				{
+					runId: input.runId,
+					stream: "decisions",
+					idempotencyKey: amendmentRequestKey(
+						request.observationId,
+						request.findingId,
+					),
+					payload: request,
+					createdAt: request.createdAt,
+					...envelope,
+				},
+			],
+		},
+	);
+	if (written.outcome === "coupled-key-exists")
+		return result(decodeAmendmentRequestPayload(written.line.payload), false);
+	return result(request, true);
 }
 
 export async function amendImplementationPlanCommand(

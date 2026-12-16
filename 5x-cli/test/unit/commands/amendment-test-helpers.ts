@@ -86,6 +86,8 @@ function item(id: string): VerdictItem {
 /**
  * Seed an implementation run with a binding on `AMENDMENT_PLAN` and a phase 2
  * reviewer step whose observation carries a `plan_amendment` cause for R1.
+ * With `planCause: false` the reviewer kept R1 as an ordinary implementation
+ * finding: the observation has no gate cause and routes to author revision.
  * Nothing authorizes the amendment yet.
  */
 export function seedImplementationAmendmentObservation(
@@ -95,10 +97,14 @@ export function seedImplementationAmendmentObservation(
 		priorCommit: string;
 		authorCommit: string;
 		mode?: "advisory" | "enforced";
+		planCause?: boolean;
 	},
 ) {
 	const { runId } = input;
-	const finding = item("R1");
+	const planCause = input.planCause ?? true;
+	const finding = planCause
+		? item("R1")
+		: { ...item("R1"), action: "auto_fix" as const };
 	const fingerprint = fingerprintImplementationVerdictItem(finding, "2");
 	const append = (
 		stream: "budget" | "steps" | "decisions",
@@ -203,11 +209,13 @@ export function seedImplementationAmendmentObservation(
 		phase: "2",
 		originalVerdict: { readiness: "not_ready", items: [finding] },
 		outcomes: [],
-		route: "human_gate",
-		nextAction: "human_gate",
+		route: planCause ? "human_gate" : "author_revision",
+		nextAction: planCause ? "human_gate" : "author_revision",
 		diagnostics: [],
 		claimObservations: [],
-		gateCauses: [{ kind: "plan_amendment", findingId: "R1", fingerprint }],
+		gateCauses: planCause
+			? [{ kind: "plan_amendment", findingId: "R1", fingerprint }]
+			: [],
 		telemetry: {
 			reviewCycles: 1,
 			fixCycles: 0,
@@ -219,7 +227,7 @@ export function seedImplementationAmendmentObservation(
 				scope_expansion: 0,
 				pre_existing: 0,
 			},
-			planAmendments: 1,
+			planAmendments: planCause ? 1 : 0,
 			addedPaths: [],
 			boundaryInventory: [],
 			effortVariance: 0,
