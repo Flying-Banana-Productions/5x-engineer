@@ -22,6 +22,32 @@ validation, and governance. You can also compose its commands in scripts.
 > `5x --version` and the [changelog][changelog]. The dashboard is still pending;
 > current output-format exceptions remain.
 
+## Features
+
+- **Separate author and reviewer agents.** Each plan, and each implemented
+  phase, is reviewed independently. Required fixes go back to the author before
+  work moves on.
+- **One phase at a time, checked by your own commands.** Your test, lint, and
+  build commands run as quality gates after each phase.
+- **You make the decisions.** Scope, architecture, risk, and budget trade-offs
+  stop at an explicit gate for you to decide. The agents don't guess.
+- **Resumable, Git-native history.** Plans, reviews, run records, and decisions
+  are Markdown files on the plan branch, so work carries across sessions and
+  machines.
+- **Isolated worktrees.** Each run can work in its own checkout, so your main
+  working tree stays free.
+- **Works with your coding tool.** OpenCode and Cursor use native subagents. Other
+  tools use the universal harness and external providers. Author and reviewer
+  can each be native or external.
+- **Delivery budgets.** Plans carry work-item estimates and architecture-burden
+  scores. 5x forecasts delivery and checks that promised simplifications were
+  actually made.
+- **GitHub issue resolution.** One request takes an issue from plan through
+  implementation, and you can resume it later.
+- **Scriptable and recoverable.** Commands print JSON by default for scripts.
+  `5x doctor` diagnoses harness, lock, worktree, and database problems and
+  applies safe fixes.
+
 ## Contents
 
 - [Install](#install)
